@@ -1,0 +1,89 @@
+"""Launcher: starts the local backend and opens the UI.
+
+    VieNeuTTS.exe                 # auto: CUDA if present, otherwise CPU/ONNX
+    VieNeuTTS.exe --backend cpu   # force CPU
+    VieNeuTTS.exe --backend gpu   # require GPU (falls back to CPU with a reason)
+    VieNeuTTS.exe --port 9000 --no-browser
+
+When frozen into a distributable build, the model bundle that ships next to the
+executable is used automatically, so the app needs no Python and no download.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import threading
+import webbrowser
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+import uvicorn
+
+from app.server import app
+
+FROZEN = getattr(sys, "frozen", False)
+
+
+def bundled_model_dir() -> Path | None:
+    """models/bundle next to the executable, if the build ships one."""
+    if not FROZEN:
+        return None
+    candidate = Path(sys.executable).parent / "models" / "bundle"
+    return candidate if (candidate / "onnx_update").is_dir() else candidate if candidate.is_dir() else None
+
+
+def already_running(host: str, port: int) -> bool:
+    """True when *our* app (not some other program) answers on the port."""
+    try:
+        with urlopen(f"http://{host}:{port}/api/health", timeout=1.5) as response:
+            return response.status == 200
+    except (URLError, OSError):
+        return False
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="VieNeu-TTS wrapper app")
+    p.add_argument("--backend", choices=["auto", "cpu", "gpu"],
+                   default=os.environ.get("VIENEU_BACKEND_MODE", "auto"))
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=int(os.environ.get("VIENEU_APP_PORT", "8765")))
+    p.add_argument("--model-dir", default=os.environ.get("VIENEU_MODEL_DIR") or None)
+    p.add_argument("--no-browser", action="store_true")
+    args = p.parse_args()
+
+    url = f"http://{args.host}:{args.port}"
+
+    if already_running(args.host, args.port):
+        print(f"[vieneu] already running at {url}")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+
+    model_dir = Path(args.model_dir) if args.model_dir else bundled_model_dir()
+    app.state.prefer = args.backend
+    app.state.model_dir = model_dir
+
+    print(f"[vieneu] backend={args.backend} models={model_dir or 'hf-cache'} -> {url}")
+    if not args.no_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        # A packaged app is usually started by double-click: keep the window
+        # open so the error is readable instead of vanishing.
+        import traceback
+
+        traceback.print_exc()
+        print(f"\n[vieneu] failed to start: {exc}")
+        if FROZEN and sys.stdin is not None and sys.stdin.isatty():
+            input("Press Enter to close…")
+        raise

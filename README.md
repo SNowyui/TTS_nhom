@@ -1,0 +1,132 @@
+﻿# VieNeu-TTS wrapper app
+
+A local wrapper around [VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS): one
+FastAPI sidecar + one static UI, running on **CPU (ONNX Runtime, torch-free)** or
+**GPU (PyTorch + CUDA)** with the same code path. The backend picks the engine at
+startup and reports what it got, so the UI can show it honestly.
+
+## Install on another PC (no Python needed)
+
+Two build variants — the only difference is **when** the 607 MB of model weights
+arrive:
+
+| Artifact | Installer | Installed | First launch |
+|---|---|---|---|
+| `VieNeuTTS-Setup-1.0.0.exe` (full) | 341 MB | 798 MB | instant, fully offline |
+| `VieNeuTTS-Setup-1.0.0-lite.exe` (thin) | **55 MB** | 191 MB | downloads 637 MB once, then offline |
+| `VieNeuTTS-win64-cpu.zip` / `-lite.zip` | — | portable, same sizes | same |
+
+The lite build shows real download progress in the UI ("downloading model… 42%",
+`done/total MB`), resumes if interrupted, and never downloads again. Weights land
+in `%LOCALAPPDATA%\VieNeuTTS\models\bundle` (kept across upgrades and uninstall),
+so the install directory stays read-only.
+
+Even the thin build is 191 MB because the *runtime* is unavoidably that size:
+`sea_g2p`'s Vietnamese G2P dictionary is 65 MB, ONNX Runtime 38 MB, NumPy 26 MB,
+plus CPython and FastAPI. Only ~25 MB of that is this app's own code.
+
+Both contain the Python runtime and every dependency — the target machine needs
+nothing installed. Install location: `%LOCALAPPDATA%\Programs\VieNeuTTS`
+(per-user, **no admin rights**).
+
+**Unsigned binary warning:** the executable has no code-signing certificate, so
+Windows SmartScreen shows *"Windows protected your PC"* on first run — *More
+info → Run anyway*. Signing it (or buying a certificate) removes that prompt;
+nothing else changes.
+
+### Rebuilding
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1        # full, weights bundled
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Lite  # thin, downloads on first run
+```
+
+Each run freezes the app, zips it, and compiles the matching installer. It needs
+the venv from `requirements.txt`; Inno Setup 6 is required only for the `.exe`
+(without it you still get the zip). Both installers share one AppId, so installing
+one over the other replaces it cleanly.
+
+**What the CPU build cannot do:** it excludes torch/transformers, so it reports
+`CPU only: torch not installed`. For GPU on a packaged app you would need a
+second `[cuda]` build (torch + CUDA ≈ +3 GB).
+
+## Run it
+
+```powershell
+# CPU (no torch needed)
+.venv\Scripts\python.exe run.py
+
+# Force CPU, fully offline from a local weights bundle
+.venv\Scripts\python.exe run.py --backend cpu --model-dir models\bundle
+
+# GPU box: install CUDA torch first, then run normally
+pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+pip install "transformers==4.57.6"
+python run.py --backend gpu
+```
+
+Opens `http://127.0.0.1:8765` (`--port`, `--host`, `--no-browser` available).
+
+## Backend selection
+
+| `--backend` | CUDA present | Result |
+|---|---|---|
+| `auto` (default) | yes | `pytorch` / `cuda`, bf16 (fp16 on cards without bf16) |
+| `auto` | no | `onnx` / `cpu`, fp32 |
+| `cpu` | yes or no | `onnx` / `cpu` |
+| `gpu` | no | falls back to `onnx` / `cpu` **and says why** in `/api/status` |
+
+`VIENEU_PRECISION=int8` switches the CPU engine to int8 — only on CPUs with
+VNNI (AVX-512 VNNI / AVX-VNNI). On older chips it degrades quality, so fp32 is
+the default.
+
+## API
+
+| Route | Purpose |
+|---|---|
+| `GET /api/status` | `state` (`loading`/`ready`/`error`), engine, device, precision, reason, load time |
+| `GET /api/voices` | preset + cloned voices |
+| `POST /api/speech` | `{text, voice, stream}` → `audio/pcm` (48 kHz s16le mono) or `audio/wav` |
+| `POST /api/voices` | multipart `name` + `audio` → clone a voice, persisted to `data/user_voices.json` |
+| `GET /api/health` | liveness for a shell/supervisor |
+
+The UI streams with `fetch` + Web Audio: buffers are scheduled as they arrive, so
+playback starts in ~0.5–0.9 s instead of waiting for the whole clip.
+
+## Wrapping it in a desktop shell
+
+The sidecar is shell-agnostic — point any of these at `http://127.0.0.1:8765`:
+
+- **Tauri / Electron**: spawn `run.py --no-browser --port 0`-style child, poll
+  `/api/status`, load the URL in a webview. Kill the child on window close.
+- **pywebview**: `webview.create_window("VieNeu TTS", "http://127.0.0.1:8765")`.
+
+Two lifecycle rules matter: keep the process warm (model load is ~17 s; a cold
+sidecar per launch feels broken), and treat `/api/status` `state` as the splash
+condition, not a fixed timer.
+
+## Offline weights bundle
+
+```
+models/bundle/
+  onnx_update/        # graphs + tokenizer + config (fp32, ~521 MB)
+  codec/              # MOSS audio tokenizer ONNX (~86 MB)
+  speaker_encoder.onnx
+  denoiser.onnx
+```
+
+`--model-dir` serves everything from disk; no Hub access at runtime. Without it
+the SDK uses the HF cache, and `HF_HUB_DISABLE_SYMLINKS=1` is set for you —
+Windows Hub symlinks otherwise make ONNX Runtime reject the external-data file.
+
+## Known limitations
+
+- **GPU path is code-complete but not executed here** — this machine has no
+  NVIDIA GPU. Verify on real hardware with `--backend gpu` and check
+  `/api/status` shows `device: cuda`.
+- CPU inference is serialized by a lock; the CUDA path allows concurrency
+  (`max_streams`), so a GPU build can serve multiple listeners.
+- First voice clone pays ~20 s of one-time encoder init. Warm it at startup if
+  cloning is a headline feature.
+- Long text is chunked internally (256 chars); there is no document/SRT import
+  yet — the upstream Gradio app has one if you need the reference.

@@ -1,0 +1,47 @@
+# ── Python ────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── Virtual environment ───────────────────────────────────────────────────
+.venv/
+venv/
+
+# ── Model weights (~600 MB: ONNX graphs, codec, speaker encoder) ──────────
+models/
+
+# ── Build / packaging output ──────────────────────────────────────────────
+build/
+dist/
+release/
+
+# ── Runtime state (dev runs): config.json, user_voices.json ───────────────
+data/
+
+# ── Generated audio and cloned-voice libraries ────────────────────────────
+*.wav
+*.mp3
+my_voices.json
+
+# ── Hugging Face caches ───────────────────────────────────────────────────
+hfhome*/
+.cache/
+
+# ── Upstream reference clone (has its own git history) ────────────────────
+VieNeu-TTS/
+
+# ── Local env / secrets ───────────────────────────────────────────────────
+.env
+.env.*
+
+# ── OS / editor noise ─────────────────────────────────────────────────────
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.log

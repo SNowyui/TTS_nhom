@@ -1,0 +1,237 @@
+"""Engine selection + model runtime for the VieNeu-TTS wrapper app.
+
+Two interchangeable engines behind one interface:
+
+  CPU -> ONNX Runtime (torch-free, fp32 by default)
+  GPU -> PyTorch + CUDA (bf16 when the card supports it, else fp16)
+
+Selection is automatic, but the caller can force a backend and the app reports
+what it actually got (and why) so the UI can show it honestly.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import threading
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Optional
+
+# Must happen before vieneu/huggingface_hub touch the cache: on Windows the Hub
+# symlinks its blobs, and ONNX Runtime then refuses the model's external-data
+# file ("external data path escapes model directory"). Copying instead of
+# symlinking makes the documented CPU path work with no patches.
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
+
+SAMPLE_RATE = 48_000
+HF_MODEL_REPOS = (
+    "pnnbao-ump/VieNeu-TTS-v3-Turbo",
+    "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
+)
+log = logging.getLogger("vieneu.app")
+
+
+@dataclass(frozen=True)
+class Backend:
+    engine: str      # "onnx" | "pytorch"
+    device: str      # "cpu" | "cuda"
+    precision: str   # "fp32" | "int8" | "bf16/fp16"
+    reason: str      # human-readable, shown in the UI
+
+
+def probe_gpu() -> tuple[bool, bool, str]:
+    """(torch_importable, cuda_available, gpu_name). Never raises."""
+    try:
+        import torch
+    except Exception:
+        return False, False, ""
+    try:
+        if torch.cuda.is_available():
+            return True, True, torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    return True, False, ""
+
+
+def detect_backend(prefer: str = "auto", probe=probe_gpu) -> Backend:
+    """Pick an engine. `prefer` is "auto" | "cpu" | "gpu"."""
+    prefer = (prefer or "auto").lower()
+    has_torch, has_cuda, gpu_name = probe()
+
+    if prefer == "cpu":
+        return Backend("onnx", "cpu", _onnx_precision(), "CPU requested")
+
+    if has_cuda:
+        return Backend("pytorch", "cuda", "bf16/fp16", f"CUDA detected: {gpu_name}")
+
+    if prefer == "gpu":
+        # Never silently pretend: run on CPU, but say exactly why.
+        return Backend(
+            "onnx", "cpu", _onnx_precision(),
+            "GPU requested but no CUDA device is visible"
+            + ("" if has_torch else " (torch is not installed)"),
+        )
+
+    if not has_torch:
+        return Backend("onnx", "cpu", _onnx_precision(), "CPU only: torch not installed")
+    return Backend("onnx", "cpu", _onnx_precision(), "CPU only: no CUDA device")
+
+
+def _onnx_precision() -> str:
+    p = os.environ.get("VIENEU_PRECISION", "fp32").lower()
+    return p if p in ("fp32", "int8") else "fp32"
+
+
+class Runtime:
+    """Loads the model once and serialises CPU inference.
+
+    The ONNX engine runs one stream at a time; the CUDA scheduler is designed
+    for concurrent streams, so the guard is only taken on CPU.
+    """
+
+    def __init__(self, backend: Backend, model_dir: Optional[Path] = None):
+        self.backend = backend
+        self.model_dir = Path(model_dir) if model_dir else None
+        self.tts = None
+        self.load_seconds: float = 0.0
+        self.error: Optional[str] = None
+        self._cpu_lock = threading.Lock()
+        self._voice_lock = threading.Lock()
+
+    # ── loading ──────────────────────────────────────────────────────────────
+    def load(self) -> None:
+        t0 = time.time()
+        if self.model_dir:
+            _use_local_weights(self.model_dir)
+        try:
+            self._construct()
+        except Exception as exc:
+            # A cache populated before HF_HUB_DISABLE_SYMLINKS was set still holds
+            # symlinks; repair it in place and retry once instead of failing the
+            # launch with a cryptic ONNX error.
+            if self.model_dir or "External data path" not in str(exc):
+                raise
+            fixed = _materialize_cache(HF_MODEL_REPOS)
+            if not fixed:
+                raise
+            log.warning("repaired %d symlinked cache files, retrying", fixed)
+            self._construct()
+        self.load_seconds = time.time() - t0
+
+    def _construct(self) -> None:
+        from vieneu import Vieneu
+
+        if self.backend.engine == "pytorch":
+            self.tts = Vieneu(backend="pytorch", device="cuda", dtype="auto")
+        else:
+            kwargs = {"backend": "onnx", "precision": self.backend.precision}
+            if self.model_dir:
+                kwargs["onnx_dir"] = str(self.model_dir / "onnx_update")
+            self.tts = Vieneu(**kwargs)
+
+    def warmup(self) -> None:
+        """Pay the first-inference cost at startup instead of on the first click."""
+        try:
+            self.tts.infer("Xin chào.", voice=self.voices()[0]["id"])
+        except Exception:
+            pass  # warmup is best-effort; a real request will surface errors
+
+    def close(self) -> None:
+        if self.tts is not None:
+            try:
+                self.tts.close()
+            except Exception:
+                pass
+
+    # ── queries ──────────────────────────────────────────────────────────────
+    def voices(self) -> list[dict]:
+        if self.tts is None:
+            return []
+        return [{"id": vid, "label": label} for label, vid in self.tts.list_preset_voices()]
+
+    # ── synthesis ────────────────────────────────────────────────────────────
+    def _guard(self):
+        return nullcontext() if self.backend.device == "cuda" else self._cpu_lock
+
+    def stream(self, text: str, voice: str) -> Iterator:
+        def gen():
+            with self._guard():
+                yield from self.tts.infer_stream(text, voice=voice)
+        return gen()
+
+    def synth(self, text: str, voice: str):
+        with self._guard():
+            return self.tts.infer(text, voice=voice)
+
+    # ── voice library ────────────────────────────────────────────────────────
+    def add_voice(self, name: str, ref_audio: str, voices_file: Path) -> None:
+        with self._voice_lock, self._guard():
+            self.tts.add_voice(name, ref_audio)
+            self.tts.save_voices(str(voices_file))
+
+
+def _use_local_weights(model_dir: Path) -> None:
+    """Serve ONNX graphs from real files on disk instead of the HF cache.
+
+    `onnx_dir` covers the backbone; the codec directory is not exposed by
+    V3TurboVieNeuTTS, so the engine's artifact fetcher is pointed at the local
+    copy as well. Without this, an offline install still hits the Hub.
+    """
+    from vieneu._v3_turbo_engine import onnx_runtime_lite as orl
+
+    codec_dir = model_dir / "codec"
+    graph_dir = model_dir / "onnx_update"
+    if not graph_dir.is_dir():
+        raise FileNotFoundError(f"missing ONNX graphs: {graph_dir}")
+
+    orl.OnnxV3LiteEngine._fetch = staticmethod(
+        lambda repo, files, sub: codec_dir if repo == orl._CODEC_REPO else model_dir / sub
+    )
+
+    # Cloning needs the speaker encoder + denoiser from the repo root; without
+    # this an offline install still tries the Hub for them.
+    local_root = {
+        name: str(model_dir / name)
+        for name in ("speaker_encoder.onnx", "denoiser.onnx")
+        if (model_dir / name).is_file()
+    }
+    if local_root:
+        original = orl.OnnxV3LiteEngine._resolve_root_file
+
+        def _resolve(self, filename):
+            return local_root.get(filename) or original(self, filename)
+
+        orl.OnnxV3LiteEngine._resolve_root_file = _resolve
+
+
+def _materialize_cache(repo_ids) -> int:
+    """Replace Hub symlinks with real files, in place, offline.
+
+    ONNX Runtime resolves symlinks before validating that a model's external
+    data sits next to the graph, so a symlinked cache is unusable no matter
+    what the loader does. Copying the blob over the link is exactly what the
+    Hub itself does when symlinks are unavailable.
+    """
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    replaced = 0
+    for repo_id in repo_ids:
+        base = Path(HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+        if not base.is_dir():
+            continue
+        for link in base.rglob("*"):
+            if not link.is_symlink():
+                continue
+            try:
+                target = link.resolve(strict=True)
+                tmp = link.with_name(link.name + ".deref")
+                shutil.copyfile(target, tmp)
+                link.unlink()
+                tmp.replace(link)
+                replaced += 1
+            except OSError as exc:  # locked or vanished: leave it, report the rest
+                log.warning("could not materialize %s: %s", link, exc)
+    return replaced
