@@ -5,8 +5,9 @@
     VieNeuTTS.exe --backend gpu   # require GPU (falls back to CPU with a reason)
     VieNeuTTS.exe --port 9000 --no-browser
 
-When frozen into a distributable build, the model bundle that ships next to the
-executable is used automatically, so the app needs no Python and no download.
+When frozen into a distributable build, a model bundle next to the executable is
+used automatically. A thin install (the default) downloads it once into
+%LOCALAPPDATA%\VieNeuTTS and runs offline from there.
 """
 from __future__ import annotations
 
@@ -22,7 +23,6 @@ from urllib.request import urlopen
 import uvicorn
 
 from app.download import bundle_ready
-from app.server import app
 
 FROZEN = getattr(sys, "frozen", False)
 
@@ -76,15 +76,30 @@ def main() -> None:
         return
 
     model_dir = Path(args.model_dir) if args.model_dir else bundled_model_dir()
-    app.state.prefer = args.backend
-    app.state.model_dir = model_dir
 
-    if model_dir:
+    # Imported after the environment below: huggingface_hub reads its offline
+    # flag once, when that module is first imported.
+    from app.server import DATA, app
+
+    if model_dir is None and FROZEN:
+        cached = DATA / "models" / "bundle"
+        if bundle_ready(cached, _precision()):
+            model_dir = cached
+
+    if model_dir is not None:
+        # Everything the engine opens is on disk, so a Hub call would only add a
+        # network round-trip; the SDK still asks for the optional voices file on
+        # every launch, which costs a timeout before ready on offline machines.
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
         source = str(model_dir)
     elif FROZEN:
         source = "download on first launch"
     else:
         source = "hf-cache"
+
+    app.state.prefer = args.backend
+    app.state.model_dir = model_dir
+
     print(f"[vieneu] backend={args.backend} models={source} -> {url}")
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()

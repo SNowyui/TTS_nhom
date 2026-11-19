@@ -127,11 +127,13 @@ models/bundle/
   codec/              # MOSS audio tokenizer ONNX (~86 MB)
   speaker_encoder.onnx
   denoiser.onnx
+  model-manifest.json # sizes of the above, written when the download completes
 ```
 
-`--model-dir` serves everything from disk; no Hub access at runtime. Without it
-the SDK uses the HF cache, and `HF_HUB_DISABLE_SYMLINKS=1` is set for you —
-Windows Hub symlinks otherwise make ONNX Runtime reject the external-data file.
+`--model-dir` (and the thin install's cache) serves everything from disk: the app
+sets `HF_HUB_OFFLINE=1` so the SDK cannot make a Hub call at runtime, and
+`HF_HUB_DISABLE_SYMLINKS=1` is set for you — Windows Hub symlinks otherwise make
+ONNX Runtime reject the external-data file.
 
 ## Known limitations
 
