@@ -21,17 +21,31 @@ from urllib.request import urlopen
 
 import uvicorn
 
+from app.download import bundle_ready
 from app.server import app
 
 FROZEN = getattr(sys, "frozen", False)
 
 
-def bundled_model_dir() -> Path | None:
-    """models/bundle next to the executable, if the build ships one."""
-    if not FROZEN:
-        return None
-    candidate = Path(sys.executable).parent / "models" / "bundle"
-    return candidate if (candidate / "onnx_update").is_dir() else candidate if candidate.is_dir() else None
+def _precision() -> str:
+    """Same fallback as the backend: anything unknown means fp32."""
+    value = os.environ.get("VIENEU_PRECISION", "fp32").strip().lower()
+    return value if value in ("fp32", "int8") else "fp32"
+
+
+def bundled_model_dir(root: Path | None = None) -> Path | None:
+    """models/bundle next to the executable, but only if it is usable.
+
+    A thin install ships without weights and a half-finished copy is not an
+    error: returning None lets the app download what is missing instead of
+    failing later with a cryptic ONNX Runtime error.
+    """
+    if root is None:
+        if not FROZEN:
+            return None
+        root = Path(sys.executable).parent
+    candidate = Path(root) / "models" / "bundle"
+    return candidate if bundle_ready(candidate, _precision()) else None
 
 
 def already_running(host: str, port: int) -> bool:
@@ -65,7 +79,13 @@ def main() -> None:
     app.state.prefer = args.backend
     app.state.model_dir = model_dir
 
-    print(f"[vieneu] backend={args.backend} models={model_dir or 'hf-cache'} -> {url}")
+    if model_dir:
+        source = str(model_dir)
+    elif FROZEN:
+        source = "download on first launch"
+    else:
+        source = "hf-cache"
+    print(f"[vieneu] backend={args.backend} models={source} -> {url}")
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 

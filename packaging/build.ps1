@@ -1,10 +1,10 @@
 # Builds the distributable Windows app (CPU).
-#   full  (default): bundles the 600 MB model -> install and use offline
-#   -Lite         : ships without weights (~140 MB), downloads them on first run
+#   default : thin installer (~55 MB) - the app downloads the model on first launch
+#   -Full   : bundles the ~600 MB weights for offline-only installs
 #
 #   powershell -ExecutionPolicy Bypass -File packaging\build.ps1
-#   powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Lite
-param([switch]$Lite)
+#   powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Full
+param([switch]$Full)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -13,7 +13,7 @@ Set-Location $root
 $py = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path $py)) { throw "venv not found: $py" }
 
-$suffix = if ($Lite) { '-lite' } else { '' }
+$suffix = if ($Full) { '-full' } else { '' }
 
 Write-Host '== cleaning =='
 Remove-Item build, dist -Recurse -Force -ErrorAction SilentlyContinue
@@ -22,14 +22,20 @@ Write-Host '== freezing (PyInstaller) =='
 & $py -m PyInstaller packaging\vieneu.spec --noconfirm --distpath dist --workpath build
 if (-not (Test-Path 'dist\VieNeuTTS\VieNeuTTS.exe')) { throw 'PyInstaller did not produce dist\VieNeuTTS\VieNeuTTS.exe' }
 
-if ($Lite) {
-    Write-Host '== lite build: model weights are downloaded on first launch =='
-} else {
+if ($Full) {
     Write-Host '== copying offline model bundle (~600 MB) =='
     $dest = Join-Path $root 'dist\VieNeuTTS\models\bundle'
     New-Item -ItemType Directory -Force $dest | Out-Null
     robocopy (Join-Path $root 'models\bundle') $dest /E /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+
+    # A manifest is what lets the app tell a complete bundle from a truncated
+    # one; without it a corrupt copy would fail at inference time instead.
+    Write-Host '== recording model manifest =='
+    & $py -c "import sys; from pathlib import Path; from app.download import write_manifest; write_manifest(Path(sys.argv[1]))" $dest
+    if ($LASTEXITCODE -ne 0) { throw 'could not write the model manifest' }
+} else {
+    Write-Host '== thin build: the model is downloaded on first launch =='
 }
 
 Write-Host '== zipping =='

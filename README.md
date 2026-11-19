@@ -7,18 +7,21 @@ startup and reports what it got, so the UI can show it honestly.
 
 ## Install on another PC (no Python needed)
 
-Two build variants — the only difference is **when** the 607 MB of model weights
-arrive:
+The installer **ships without weights**: on first launch the app downloads the
+607 MB of model files, with progress, and never downloads them again. A second
+installer bundles them for machines that are offline from the start.
 
 | Artifact | Installer | Installed | First launch |
 |---|---|---|---|
-| `VieNeuTTS-Setup-1.0.0.exe` (full) | 341 MB | 798 MB | instant, fully offline |
-| `VieNeuTTS-Setup-1.0.0-lite.exe` (thin) | **55 MB** | 191 MB | downloads 637 MB once, then offline |
-| `VieNeuTTS-win64-cpu.zip` / `-lite.zip` | — | portable, same sizes | same |
+| `VieNeuTTS-Setup-1.0.0.exe` (default, thin) | **55 MB** | 191 MB | downloads 637 MB once, then offline |
+| `VieNeuTTS-Setup-1.0.0-full.exe` (offline installs) | 341 MB | 798 MB | instant, fully offline |
+| `VieNeuTTS-win64-cpu.zip` / `-full.zip` | — | portable, same sizes | same |
 
-The lite build shows real download progress in the UI ("downloading model… 42%",
-`done/total MB`), resumes if interrupted, and never downloads again. Weights land
-in `%LOCALAPPDATA%\VieNeuTTS\models\bundle` (kept across upgrades and uninstall),
+The download shows real progress in the UI ("downloading model… 42%",
+`done/total MB`) and resumes if it is interrupted; a bundle that does not match
+the recorded `model-manifest.json` is repaired on the next launch, so a killed
+download cannot leave the app permanently broken. Weights land in
+`%LOCALAPPDATA%\VieNeuTTS\models\bundle` (kept across upgrades and uninstall),
 so the install directory stays read-only.
 
 Even the thin build is 191 MB because the *runtime* is unavoidably that size:
@@ -37,14 +40,16 @@ nothing else changes.
 ### Rebuilding
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging\build.ps1        # full, weights bundled
-powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Lite  # thin, downloads on first run
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1        # thin (default), downloads on first run
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Full  # bundled weights, offline install
 ```
 
 Each run freezes the app, zips it, and compiles the matching installer. It needs
 the venv from `requirements.txt`; Inno Setup 6 is required only for the `.exe`
 (without it you still get the zip). Both installers share one AppId, so installing
-one over the other replaces it cleanly.
+one over the other replaces it cleanly. `-Full` writes the model manifest next to
+the copied weights, which is how the app tells a complete bundle from a truncated
+one.
 
 **What the CPU build cannot do:** it excludes torch/transformers, so it reports
 `CPU only: torch not installed`. For GPU on a packaged app you would need a
