@@ -93,6 +93,10 @@ the default.
 The UI streams with `fetch` + Web Audio: buffers are scheduled as they arrive, so
 playback starts in ~0.5–0.9 s instead of waiting for the whole clip.
 
+**Stop** stops the engine too: the request is cancelled, the model stops within
+one chunk and the lock is released, so the next Generate starts immediately. A
+reloaded tab or a dropped connection behaves the same way.
+
 **Save WAV** uses the name in the *File name* field: it is sanitised for Windows
 (illegal characters replaced, `.wav` appended, 80-char cap) and defaults to a
 timestamp. Chromium browsers open a native Save-As dialog so the folder is

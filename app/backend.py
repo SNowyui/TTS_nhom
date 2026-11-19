@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import shutil
 import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Optional
 
 # Must happen before vieneu/huggingface_hub touch the cache: on Windows the Hub
 # symlinks its blobs, and ONNX Runtime then refuses the model's external-data
@@ -31,6 +32,13 @@ HF_MODEL_REPOS = (
     "pnnbao-ump/VieNeu-TTS-v3-Turbo",
     "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
 )
+
+# A stream keeps at most this many chunks buffered ahead of the HTTP consumer
+# (~4 s of audio). If nothing reads for STREAM_STALL_SECONDS, the producer gives
+# up rather than generating into a queue nobody drains.
+STREAM_QUEUE_MAX = 32
+STREAM_STALL_SECONDS = 10.0
+
 log = logging.getLogger("vieneu.app")
 
 
@@ -156,11 +164,9 @@ class Runtime:
     def _guard(self):
         return nullcontext() if self.backend.device == "cuda" else self._cpu_lock
 
-    def stream(self, text: str, voice: str) -> Iterator:
-        def gen():
-            with self._guard():
-                yield from self.tts.infer_stream(text, voice=voice)
-        return gen()
+    def open_stream(self, text: str, voice: str, **kwargs) -> "Stream":
+        """Start synthesis on its own thread; read chunks with `Stream.take`."""
+        return Stream(self, text, voice, **kwargs)
 
     def synth(self, text: str, voice: str):
         with self._guard():
@@ -171,6 +177,93 @@ class Runtime:
         with self._voice_lock, self._guard():
             self.tts.add_voice(name, ref_audio)
             self.tts.save_voices(str(voices_file))
+
+
+class Stream:
+    """One synthesis run, produced by a thread that owns the engine.
+
+    The CPU engine is single-tenant, so the lock has to be held for the whole
+    generation. Holding it *inside* a generator that the HTTP layer iterates
+    leaks it the moment the consumer disappears — the Stop button, a reloaded
+    tab and a dropped connection all abandon the generator at a `yield`, which
+    stays suspended with the lock taken and makes every later request wait
+    forever. Here the lock can only ever be held by a thread that is guaranteed
+    to exit, and the consumer merely reads finished chunks.
+
+    `close()` is non-blocking because it is called from the event loop; the
+    producer notices within one chunk of the engine's `yield`.
+    """
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        text: str,
+        voice: str,
+        *,
+        queue_max: int = STREAM_QUEUE_MAX,
+        stall_seconds: float = STREAM_STALL_SECONDS,
+    ):
+        self.error: Optional[Exception] = None
+        self._runtime = runtime
+        self._text = text
+        self._voice = voice
+        self._queue: queue.Queue = queue.Queue(maxsize=queue_max)
+        self._cancel = threading.Event()
+        self._finished = threading.Event()
+        self._stall_seconds = stall_seconds
+        self._thread = threading.Thread(target=self._produce, name="tts-stream", daemon=True)
+        self._thread.start()
+
+    # ── consumer side (event loop) ───────────────────────────────────────────
+    @property
+    def finished(self) -> bool:
+        return self._finished.is_set()
+
+    def take(self):
+        """Next PCM chunk, or None while the producer has not queued one yet."""
+        try:
+            return self._queue.get_nowait()
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        """Ask the producer to stop. Never blocks, never raises."""
+        self._cancel.set()
+
+    def wait(self, timeout: float) -> bool:
+        """Block until the producer exits. For shutdown and tests only."""
+        return self._finished.wait(timeout)
+
+    # ── producer side (worker thread) ────────────────────────────────────────
+    def _produce(self) -> None:
+        try:
+            with self._runtime._guard():
+                for chunk in self._runtime.tts.infer_stream(self._text, voice=self._voice):
+                    if self._cancel.is_set():
+                        log.info("stream cancelled by client, lock released")
+                        return
+                    if not self._enqueue(chunk):
+                        log.info(
+                            "stream abandoned by consumer after %.0fs, lock released",
+                            self._stall_seconds,
+                        )
+                        return
+        except Exception as exc:
+            self.error = exc
+            log.exception("stream failed")
+        finally:
+            self._finished.set()
+
+    def _enqueue(self, chunk) -> bool:
+        deadline = time.monotonic() + self._stall_seconds
+        while not self._cancel.is_set():
+            try:
+                self._queue.put(chunk, timeout=0.2)
+                return True
+            except queue.Full:
+                if time.monotonic() > deadline:
+                    return False
+        return False
 
 
 def _use_local_weights(model_dir: Path) -> None:

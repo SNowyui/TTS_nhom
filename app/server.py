@@ -6,6 +6,7 @@ shell (Tauri, Electron, pywebview) can host this process and point at it.
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import os
@@ -21,12 +22,17 @@ import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from .backend import SAMPLE_RATE, Backend, Runtime, detect_backend
+from .backend import SAMPLE_RATE, Backend, Runtime, Stream, detect_backend
 from .download import ensure_models
 
 log = logging.getLogger("vieneu.app")
 STATIC = Path(__file__).parent / "static"
+
+# How often the streaming endpoint checks whether the producer has a new chunk.
+# Chunks are ~100 ms of audio, so this only adds a few ms of wake-up latency.
+STREAM_POLL_SECONDS = 0.015
 
 
 def _user_data_dir() -> Path:
@@ -149,9 +155,26 @@ def voices():
     return {"voices": _ready().voices()}
 
 
-def _pcm(chunks) -> bytes:
-    for chunk in chunks:
-        yield (np.clip(chunk, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+async def _pcm_stream(session: Stream):
+    """Yield PCM frames while the producer thread runs.
+
+    Starlette cancels this generator when the client goes away, and the
+    `finally` is what stops the producer — so Stop, a reloaded tab or a dropped
+    connection releases the engine lock instead of wedging the next request.
+    """
+    try:
+        while True:
+            chunk = session.take()
+            if chunk is not None:
+                yield (np.clip(chunk, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                continue
+            if session.finished:
+                if session.error is not None:
+                    raise session.error
+                return
+            await asyncio.sleep(STREAM_POLL_SECONDS)
+    finally:
+        session.close()
 
 
 @app.post("/api/speech")
@@ -163,7 +186,7 @@ def speech(req: SpeechRequest):
 
     if req.stream:
         return StreamingResponse(
-            _pcm(rt.stream(text, voice)),
+            _pcm_stream(rt.open_stream(text, voice)),
             media_type="audio/pcm",
             headers={
                 "X-Sample-Rate": str(SAMPLE_RATE),
@@ -194,7 +217,10 @@ async def clone_voice(name: str = Form(...), audio: UploadFile = File(...)):
         tmp.write(await audio.read())
         ref = tmp.name
     try:
-        rt.add_voice(name, ref, VOICES_FILE)
+        # Cloning runs the engine (denoise + speaker encoder + codes): ~20 s the
+        # first time. Off the event loop, or every other request — including the
+        # UI's own /api/status poll — stalls for that whole time.
+        await run_in_threadpool(rt.add_voice, name, ref, VOICES_FILE)
     except Exception as exc:
         raise HTTPException(400, f"could not clone voice: {exc}") from exc
     finally:
