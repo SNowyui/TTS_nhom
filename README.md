@@ -93,6 +93,11 @@ the default.
 The UI streams with `fetch` + Web Audio: buffers are scheduled as they arrive, so
 playback starts in ~0.5–0.9 s instead of waiting for the whole clip.
 
+**Save WAV** uses the name in the *File name* field: it is sanitised for Windows
+(illegal characters replaced, `.wav` appended, 80-char cap) and defaults to a
+timestamp. Chromium browsers open a native Save-As dialog so the folder is
+selectable; others fall back to a download with that name.
+
 ## Wrapping it in a desktop shell
 
 The sidecar is shell-agnostic — point any of these at `http://127.0.0.1:8765`:

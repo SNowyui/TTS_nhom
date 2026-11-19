@@ -33,6 +33,7 @@
   }
   textarea:focus { border-color: #3d4b60; }
   .row { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+  #fname { flex: 1 1 260px; min-width: 200px; }
   select, input[type=text] {
     background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
     border-radius: 10px; padding: 9px 12px; font: inherit; outline: none;
@@ -68,8 +69,12 @@
       <select id="voice" aria-label="Voice"></select>
       <button id="go">Generate</button>
       <button id="stop" class="ghost" disabled>Stop</button>
-      <button id="save" class="ghost">Save WAV</button>
       <span class="meta" id="meta"></span>
+    </div>
+    <div class="row">
+      <label class="hint" for="fname">File name</label>
+      <input type="text" id="fname" spellcheck="false" autocomplete="off" />
+      <button id="save" class="ghost">Save WAV</button>
     </div>
     <div class="bar"><i id="prog"></i></div>
     <div class="hint" id="hint">Streams as it generates — audio starts before the sentence is finished.</div>
@@ -210,9 +215,47 @@ async function speak() {
   }
 }
 
+// <filename-utils>
+function defaultWavName(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `vieneu-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
+    + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.wav`;
+}
+
+function cleanWavName(raw, fallback = defaultWavName()) {
+  let n = String(raw || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+/, '')
+    .slice(0, 80)
+    .replace(/[.\s]+$/, '');
+  if (!n) n = fallback;
+  if (!/\.wav$/i.test(n)) n += '.wav';
+  return n;
+}
+// </filename-utils>
+
 async function saveWav() {
   const text = $('text').value.trim();
   if (!text) return;
+  const fname = cleanWavName($('fname').value);
+  $('fname').value = fname;
+
+  // Pick the destination BEFORE rendering: the file picker needs the click's
+  // user activation, which a multi-second render would consume.
+  let handle = null;
+  if (window.showSaveFilePicker) {
+    try {
+      handle = await window.showSaveFilePicker({
+        suggestedName: fname,
+        types: [{ description: 'WAV audio', accept: { 'audio/wav': ['.wav'] } }],
+      });
+    } catch (e) {
+      if (e.name === 'AbortError') { $('meta').textContent = 'cancelled'; return; }
+    }
+  }
+
   $('meta').textContent = 'rendering…';
   try {
     const res = await fetch('/api/speech', {
@@ -220,11 +263,19 @@ async function saveWav() {
       body: JSON.stringify({ text, voice: $('voice').value, stream: false }),
     });
     if (!res.ok) throw new Error((await res.text()) || res.statusText);
-    const url = URL.createObjectURL(await res.blob());
+    const blob = await res.blob();
+    if (handle) {
+      const w = await handle.createWritable();
+      await w.write(blob);
+      await w.close();
+      $('meta').textContent = `saved ${handle.name}`;
+      return;
+    }
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = 'vieneu.wav'; a.click();
-    URL.revokeObjectURL(url);
-    $('meta').textContent = 'saved';
+    a.href = url; a.download = fname; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    $('meta').textContent = `saved ${fname}`;
   } catch (e) { $('err').textContent = e.message; }
 }
 
@@ -246,6 +297,7 @@ async function clone() {
 }
 
 $('go').onclick = speak;
+$('fname').value = defaultWavName();
 $('stop').onclick = () => { abort?.abort(); stopPlayback(); busy = false; $('go').disabled = false; $('stop').disabled = true; };
 $('save').onclick = saveWav;
 $('cloneBtn').onclick = clone;
