@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .download import bundle_subdir
+
 # Must happen before vieneu/huggingface_hub touch the cache: on Windows the Hub
 # symlinks its blobs, and ONNX Runtime then refuses the model's external-data
 # file ("external data path escapes model directory"). Copying instead of
@@ -113,7 +115,7 @@ class Runtime:
     def load(self) -> None:
         t0 = time.time()
         if self.model_dir:
-            _use_local_weights(self.model_dir)
+            _use_local_weights(self.model_dir, self.backend.precision)
         try:
             self._construct()
         except Exception as exc:
@@ -137,7 +139,9 @@ class Runtime:
         else:
             kwargs = {"backend": "onnx", "precision": self.backend.precision}
             if self.model_dir:
-                kwargs["onnx_dir"] = str(self.model_dir / "onnx_update")
+                # int8 and fp32 graphs live in different folders; the download
+                # uses the same mapping, so the two cannot disagree.
+                kwargs["onnx_dir"] = str(self.model_dir / bundle_subdir(self.backend.precision))
             self.tts = Vieneu(**kwargs)
 
     def warmup(self) -> None:
@@ -266,19 +270,22 @@ class Stream:
         return False
 
 
-def _use_local_weights(model_dir: Path) -> None:
+def _use_local_weights(model_dir: Path, precision: str = "fp32") -> None:
     """Serve ONNX graphs from real files on disk instead of the HF cache.
 
     `onnx_dir` covers the backbone; the codec directory is not exposed by
     V3TurboVieNeuTTS, so the engine's artifact fetcher is pointed at the local
     copy as well. Without this, an offline install still hits the Hub.
+
+    The graph folder depends on the precision (`onnx_update` / `onnx_int8`) and
+    must match where the download put the files, hence `bundle_subdir`.
     """
     from vieneu._v3_turbo_engine import onnx_runtime_lite as orl
 
     codec_dir = model_dir / "codec"
-    graph_dir = model_dir / "onnx_update"
+    graph_dir = model_dir / bundle_subdir(precision)
     if not graph_dir.is_dir():
-        raise FileNotFoundError(f"missing ONNX graphs: {graph_dir}")
+        raise FileNotFoundError(f"missing ONNX graphs for {precision}: {graph_dir}")
 
     orl.OnnxV3LiteEngine._fetch = staticmethod(
         lambda repo, files, sub: codec_dir if repo == orl._CODEC_REPO else model_dir / sub
